@@ -3,21 +3,25 @@ import pandas as pd
 import streamlit as st
 from math3d import Mat4
 from mesh_gen import compute_diagnostics, generate_part
-from renderer import render_orthographic, render_perspective
+from renderer import build_interactive_3d_scene, generate_metal_texture, render_orthographic, render_perspective
 
 
 st.set_page_config(page_title="Лабораторная работа №6", layout="wide")
-st.title("3D-моделирование и программный Z-буфер (ЛР №6)")
-st.caption("Процедурная генерация по Seed, матричная алгебра 4×4, вращение вокруг P1P2, 4 проекции, Z-буфер и плоское закрашивание Ламберта")
+st.title("3D-моделирование, металлическая текстура и программный Z-буфер (ЛР №6)")
+st.caption("Процедурная генерация по Seed, матричная алгебра 4×4, интерактивный 3D-вьюпорт, программный Z-буфер с текстурой металла и 3 ортографические проекции")
 
 if "reset_counter" not in st.session_state:
     st.session_state["reset_counter"] = 0
 
 rc = st.session_state["reset_counter"]
 
-st.sidebar.header("1. Генерация детали (Seed)")
+st.sidebar.header("1. Генерация детали и материал")
 seed_val = st.sidebar.number_input("Seed", min_value=0, max_value=999999, value=42, step=1)
-twist_layers = st.sidebar.slider("Детализация закрутки (слои)", min_value=1, max_value=10, value=2)
+twist_layers = st.sidebar.slider("Детализация закрутки (слои)", min_value=1, max_value=10, value=3)
+metal_preset = st.sidebar.selectbox(
+    "Металлическая текстура",
+    ["Сталь (шлифованная)", "Титан (тёмный)", "Бронза / Латунь", "Хром (зеркальный)"],
+)
 
 if st.sidebar.button("Сгенерировать", type="primary", use_container_width=True):
     st.session_state["active_seed"] = int(seed_val)
@@ -64,17 +68,19 @@ with st.sidebar.expander("Вращение вокруг оси P1P2", expanded=T
     p2z = c3.number_input("P2.z", value=80.0, step=10.0, key=f"p2z_{rc}")
     theta_p1p2 = st.slider("Угол θ вокруг P1P2 (°)", -180.0, 180.0, 0.0, 2.0, key=f"th_{rc}")
 
-st.sidebar.header("3. Камера и освещение")
-cam_azim = st.sidebar.slider("Орбита камеры: азимут (°)", -180.0, 180.0, 38.0, 2.0)
-cam_elev = st.sidebar.slider("Орбита камеры: высота (°)", -85.0, 85.0, 26.0, 2.0)
-cam_dist = st.sidebar.slider("Дистанция камеры (Zoom)", 140.0, 650.0, 310.0, 10.0)
-cam_fov = st.sidebar.slider("Угол обзора FOV (°)", 25.0, 85.0, 48.0, 1.0)
-show_wire = st.sidebar.checkbox("Показывать рёбра поверх Z-буфера", value=False)
+st.sidebar.header("3. Освещение и камера Z-буфера")
+show_wire = st.sidebar.checkbox("Показывать рёбра сетки", value=False)
 
-with st.sidebar.expander("Источник света (Ламберт)", expanded=False):
+with st.sidebar.expander("Источник света (Ламберт / Фонг)", expanded=True):
     lx = st.slider("Свет X", -400.0, 400.0, 180.0, 10.0)
     ly = st.slider("Свет Y", -400.0, 400.0, 220.0, 10.0)
     lz = st.slider("Свет Z", -400.0, 400.0, 260.0, 10.0)
+
+with st.sidebar.expander("Параметры камеры программного Z-буфера", expanded=False):
+    cam_azim = st.slider("Азимут (°)", -180.0, 180.0, 38.0, 2.0)
+    cam_elev = st.slider("Высота (°)", -85.0, 85.0, 26.0, 2.0)
+    cam_dist = st.slider("Дистанция (Zoom)", 140.0, 650.0, 310.0, 10.0)
+    cam_fov = st.slider("Угол обзора FOV (°)", 25.0, 85.0, 48.0, 1.0)
 
 m_scale = Mat4.scaling(sx, sy, sz)
 m_rot_xyz = Mat4.multiply(Mat4.rot_z(rz), Mat4.multiply(Mat4.rot_y(ry), Mat4.rot_x(rx)))
@@ -104,35 +110,57 @@ st.caption(
     f"Центр масс: ({cx:.2f}; {cy:.2f}; {cz:.2f})"
 )
 
-az = math.radians(cam_azim)
-el = math.radians(cam_elev)
-target_pt = (0.0, 0.0, mesh["params"]["Высота (H)"] * 0.4)
-eye_pt = (
-    target_pt[0] + cam_dist * math.cos(el) * math.sin(az),
-    target_pt[1] + cam_dist * math.sin(el),
-    target_pt[2] + cam_dist * math.cos(el) * math.cos(az),
-)
-
 col_main, col_ortho = st.columns([1.35, 1.0])
 
 with col_main:
-    st.subheader("Перспективная проекция (Z-буфер + Ламберт)")
-    persp_img = render_perspective(
-        world_verts=world_verts,
-        triangles=mesh["triangles"],
-        edges=mesh["edges"],
-        det_sign=det_sign,
-        eye=eye_pt,
-        target=target_pt,
-        fov_deg=cam_fov,
-        light_pos=(lx, ly, lz),
-        p1_axis=(p1x, p1y, p1z),
-        p2_axis=(p2x, p2y, p2z),
-        show_wireframe=show_wire,
-        width=560,
-        height=420,
-    )
-    st.image(persp_img, use_container_width=True)
+    tab_3d, tab_zbuf = st.tabs([
+        "Интерактивное 3D (вращение мышкой + металл)",
+        "Программный Z-буфер (текстурирование + LookAt)",
+    ])
+
+    with tab_3d:
+        fig_3d = build_interactive_3d_scene(
+            base_verts=mesh["vertices"],
+            world_verts=world_verts,
+            triangles=mesh["triangles"],
+            edges=mesh["edges"],
+            det_sign=det_sign,
+            light_pos=(lx, ly, lz),
+            p1_axis=(p1x, p1y, p1z),
+            p2_axis=(p2x, p2y, p2z),
+            metal_preset=metal_preset,
+            show_wireframe=show_wire,
+        )
+        st.plotly_chart(fig_3d, use_container_width=True)
+
+    with tab_zbuf:
+        az = math.radians(cam_azim)
+        el = math.radians(cam_elev)
+        target_pt = (0.0, 0.0, mesh["params"]["Высота (H)"] * 0.4)
+        eye_pt = (
+            target_pt[0] + cam_dist * math.cos(el) * math.sin(az),
+            target_pt[1] + cam_dist * math.sin(el),
+            target_pt[2] + cam_dist * math.cos(el) * math.cos(az),
+        )
+        persp_img = render_perspective(
+            base_verts=mesh["vertices"],
+            world_verts=world_verts,
+            triangles=mesh["triangles"],
+            edges=mesh["edges"],
+            det_sign=det_sign,
+            eye=eye_pt,
+            target=target_pt,
+            fov_deg=cam_fov,
+            light_pos=(lx, ly, lz),
+            p1_axis=(p1x, p1y, p1z),
+            p2_axis=(p2x, p2y, p2z),
+            seed=active_seed,
+            metal_preset=metal_preset,
+            show_wireframe=show_wire,
+            width=560,
+            height=420,
+        )
+        st.image(persp_img, use_container_width=True)
 
     st.subheader("Результирующая матрица моделирования M (4×4)")
     df_mat = pd.DataFrame(

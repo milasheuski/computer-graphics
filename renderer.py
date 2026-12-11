@@ -1,10 +1,33 @@
 import math
 import numpy as np
+import plotly.graph_objects as go
 from PIL import Image, ImageDraw
 from math3d import Mat4
 
 
-def _rasterize_triangle(color_buf, z_buf, p0, p1, p2, color):
+def generate_metal_texture(size=256, seed=42):
+    rng = np.random.default_rng(int(seed))
+    y, x = np.mgrid[0:size, 0:size].astype(np.float64)
+    streaks = rng.normal(0.0, 1.0, (size, 1))
+    streaks = np.repeat(streaks, size, axis=1)
+    fine = rng.normal(0.0, 0.35, (size, size))
+    wave = 0.08 * np.sin(2.0 * np.pi * y / 16.0) + 0.05 * np.cos(2.0 * np.pi * x / 64.0)
+    grain = np.clip(0.5 + 0.14 * streaks + 0.06 * fine + wave, 0.1, 0.95)
+    tex = np.zeros((size, size, 3), dtype=np.float64)
+    tex[:, :, 0] = 152.0 + 78.0 * grain
+    tex[:, :, 1] = 162.0 + 80.0 * grain
+    tex[:, :, 2] = 176.0 + 82.0 * grain
+    return np.clip(tex, 0, 255).astype(np.uint8)
+
+
+def _sample_metal_uv(tex, u, v):
+    h, w, _ = tex.shape
+    iu = np.mod(np.floor(u * w).astype(np.int64), w)
+    iv = np.mod(np.floor(v * h).astype(np.int64), h)
+    return tex[iv, iu].astype(np.float64)
+
+
+def _rasterize_textured_triangle(color_buf, z_buf, p0, p1, p2, uv0, uv1, uv2, tex, shade, spec_add):
     h, w, _ = color_buf.shape
     x0, y0, z0 = p0
     x1, y1, z1 = p1
@@ -51,11 +74,20 @@ def _rasterize_triangle(color_buf, z_buf, p0, p1, p2, color):
     if not np.any(depth_pass):
         return
 
+    b0_p = b0[depth_pass]
+    b1_p = b1[depth_pass]
+    b2_p = b2[depth_pass]
+
+    u_vals = b0_p * uv0[0] + b1_p * uv1[0] + b2_p * uv2[0]
+    v_vals = b0_p * uv0[1] + b1_p * uv1[1] + b2_p * uv2[1]
+    albedo = _sample_metal_uv(tex, u_vals, v_vals)
+    lit = np.clip(albedo * shade + spec_add, 0, 255).astype(np.uint8)
+
     my, mx = np.where(mask)
     py = my[depth_pass]
     px = mx[depth_pass]
     sub_z[py, px] = z_vals[depth_pass]
-    sub_c[py, px] = color
+    sub_c[py, px] = lit
 
 
 def _draw_dashed_line(draw, p1, p2, fill, width=2, dash=7):
@@ -75,7 +107,157 @@ def _draw_dashed_line(draw, p1, p2, fill, width=2, dash=7):
         draw.line([(sx, sy), (ex, ey)], fill=fill, width=width)
 
 
+def build_interactive_3d_scene(
+    base_verts,
+    world_verts,
+    triangles,
+    edges,
+    det_sign,
+    light_pos,
+    p1_axis,
+    p2_axis,
+    metal_preset="Сталь (шлифованная)",
+    show_wireframe=False,
+):
+    pts3 = [(v[0] / v[3], v[1] / v[3], v[2] / v[3]) for v in world_verts]
+    xs = [p[0] for p in pts3]
+    ys = [p[1] for p in pts3]
+    zs = [p[2] for p in pts3]
+
+    palette = {
+        "Сталь (шлифованная)": ("#9AA7B8", "#DCE4EE", "#586575", 0.9, 0.85, 0.95),
+        "Титан (тёмный)": ("#6B7685", "#B6C2D1", "#3B434E", 0.88, 0.8, 0.9),
+        "Бронза / Латунь": ("#B58A4A", "#F3D399", "#6B4E23", 0.92, 0.85, 0.95),
+        "Хром (зеркальный)": ("#BCC6D4", "#FFFFFF", "#6E7B8B", 0.96, 1.0, 1.0),
+    }[metal_preset]
+
+    base_col, hi_col, lo_col, met_val, spec_val, rough_inv = palette
+
+    vert_colors = []
+    for bv in base_verts:
+        ang = math.atan2(bv[1], bv[0])
+        rad = math.hypot(bv[0], bv[1])
+        grain = 0.5 + 0.35 * math.sin(14.0 * ang + 0.12 * bv[2]) + 0.15 * math.cos(0.35 * rad)
+        if grain > 0.68:
+            vert_colors.append(hi_col)
+        elif grain < 0.32:
+            vert_colors.append(lo_col)
+        else:
+            vert_colors.append(base_col)
+
+    flip = det_sign < 0.0
+    ti = [t[0] for t in triangles]
+    tj = [t[2] if flip else t[1] for t in triangles]
+    tk = [t[1] if flip else t[2] for t in triangles]
+
+    fig = go.Figure()
+
+    fig.add_trace(
+        go.Mesh3d(
+            x=xs,
+            y=ys,
+            z=zs,
+            i=ti,
+            j=tj,
+            k=tk,
+            vertexcolor=vert_colors,
+            flatshading=True,
+            lighting=dict(
+                ambient=0.25,
+                diffuse=0.82,
+                specular=spec_val,
+                roughness=max(0.08, 1.0 - rough_inv * 0.82),
+                fresnel=met_val,
+            ),
+            lightposition=dict(x=float(light_pos[0]), y=float(light_pos[1]), z=float(light_pos[2])),
+            name="Металлическая деталь",
+            hoverinfo="skip",
+        )
+    )
+
+    if show_wireframe:
+        ex, ey, ez = [], [], []
+        for u, v in edges:
+            ex.extend([pts3[u][0], pts3[v][0], None])
+            ey.extend([pts3[u][1], pts3[v][1], None])
+            ez.extend([pts3[u][2], pts3[v][2], None])
+        fig.add_trace(
+            go.Scatter3d(
+                x=ex,
+                y=ey,
+                z=ez,
+                mode="lines",
+                line=dict(color="#1E293B", width=2),
+                name="Рёбра сетки",
+                hoverinfo="skip",
+            )
+        )
+
+    fig.add_trace(
+        go.Scatter3d(
+            x=[p1_axis[0], p2_axis[0]],
+            y=[p1_axis[1], p2_axis[1]],
+            z=[p1_axis[2], p2_axis[2]],
+            mode="lines+markers+text",
+            line=dict(color="#D72678", width=5, dash="dash"),
+            marker=dict(size=5, color="#D72678"),
+            text=["P1", "P2"],
+            textposition="top center",
+            name="Ось вращения P1P2",
+        )
+    )
+
+    fig.add_trace(
+        go.Scatter3d(
+            x=[light_pos[0]],
+            y=[light_pos[1]],
+            z=[light_pos[2]],
+            mode="markers+text",
+            marker=dict(size=7, color="#F5B819", line=dict(color="#7C5300", width=2)),
+            text=["Источник света L"],
+            textposition="top center",
+            name="Источник света L",
+        )
+    )
+
+    axes_lines = [
+        ([0, 130], [0, 0], [0, 0], "#DC2626", "X"),
+        ([0, 0], [0, 130], [0, 0], "#16A34A", "Y"),
+        ([0, 0], [0, 0], [0, 130], "#2563EB", "Z"),
+    ]
+    for ax_x, ax_y, ax_z, col, lbl in axes_lines:
+        fig.add_trace(
+            go.Scatter3d(
+                x=ax_x,
+                y=ax_y,
+                z=ax_z,
+                mode="lines+text",
+                line=dict(color=col, width=4),
+                text=["", lbl],
+                textposition="top center",
+                showlegend=False,
+                hoverinfo="skip",
+            )
+        )
+
+    fig.update_layout(
+        margin=dict(l=0, r=0, t=10, b=0),
+        height=490,
+        paper_bgcolor="#F8FAFC",
+        legend=dict(orientation="h", yanchor="bottom", y=0.01, xanchor="left", x=0.01, bgcolor="rgba(255,255,255,0.8)"),
+        scene=dict(
+            aspectmode="data",
+            xaxis=dict(title="X", backgroundcolor="#F1F5F9", gridcolor="#CBD5E1", zerolinecolor="#94A3B8"),
+            yaxis=dict(title="Y", backgroundcolor="#F1F5F9", gridcolor="#CBD5E1", zerolinecolor="#94A3B8"),
+            zaxis=dict(title="Z", backgroundcolor="#E2E8F0", gridcolor="#CBD5E1", zerolinecolor="#94A3B8"),
+            camera=dict(eye=dict(x=1.45, y=1.35, z=1.15)),
+        ),
+    )
+    return fig
+
+
 def render_perspective(
+    base_verts,
     world_verts,
     triangles,
     edges,
@@ -86,6 +268,8 @@ def render_perspective(
     light_pos,
     p1_axis,
     p2_axis,
+    seed=42,
+    metal_preset="Сталь (шлифованная)",
     show_wireframe=False,
     width=520,
     height=380,
@@ -93,11 +277,27 @@ def render_perspective(
     color_buf = np.full((height, width, 3), 247, dtype=np.uint8)
     z_buf = np.full((height, width), np.inf, dtype=np.float64)
 
+    tex = generate_metal_texture(256, seed=seed)
+    tint = {
+        "Сталь (шлифованная)": np.array([0.96, 1.0, 1.06]),
+        "Титан (тёмный)": np.array([0.74, 0.78, 0.85]),
+        "Бронза / Латунь": np.array([1.15, 0.94, 0.62]),
+        "Хром (зеркальный)": np.array([1.05, 1.08, 1.12]),
+    }[metal_preset]
+    tex = np.clip(tex.astype(np.float64) * tint, 0, 255).astype(np.uint8)
+
     view_mat = Mat4.look_at(eye, target, (0.0, 1.0, 0.0))
     proj_mat = Mat4.perspective(fov_deg, width / float(height), 1.0, 2500.0)
     vp_mat = Mat4.multiply(proj_mat, view_mat)
 
     pts3 = [(v[0] / v[3], v[1] / v[3], v[2] / v[3]) for v in world_verts]
+    uvs = [
+        (
+            0.5 + math.atan2(bv[1], bv[0]) / (2.0 * math.pi) * 3.0,
+            bv[2] / 60.0 + math.hypot(bv[0], bv[1]) / 120.0,
+        )
+        for bv in base_verts
+    ]
 
     screen_pts = []
     for p in pts3:
@@ -114,7 +314,6 @@ def render_perspective(
             screen_pts.append((sx, sy, ndc_z))
 
     flip_winding = det_sign < 0.0
-    base_rgb = np.array([62.0, 128.0, 196.0], dtype=np.float64)
 
     for i0, i1, i2 in triangles:
         if flip_winding:
@@ -133,15 +332,29 @@ def render_perspective(
         normal = Mat4.normalize3(Mat4.cross3(e1, e2))
 
         center = ((a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0)
-        to_cam = Mat4.sub3(eye, center)
+        to_cam = Mat4.normalize3(Mat4.sub3(eye, center))
         if Mat4.dot3(normal, to_cam) <= 0.0:
             continue
 
         to_light = Mat4.normalize3(Mat4.sub3(light_pos, center))
         diff = max(0.0, Mat4.dot3(normal, to_light))
-        shade = 0.22 + 0.78 * diff
-        tri_color = np.clip(base_rgb * shade, 0, 255).astype(np.uint8)
-        _rasterize_triangle(color_buf, z_buf, sp0, sp1, sp2, tri_color)
+        half_vec = Mat4.normalize3((to_light[0] + to_cam[0], to_light[1] + to_cam[1], to_light[2] + to_cam[2]))
+        spec = (max(0.0, Mat4.dot3(normal, half_vec)) ** 28) * 115.0
+        shade = 0.24 + 0.86 * diff
+
+        _rasterize_textured_triangle(
+            color_buf,
+            z_buf,
+            sp0,
+            sp1,
+            sp2,
+            uvs[i0],
+            uvs[i1],
+            uvs[i2],
+            tex,
+            shade,
+            spec,
+        )
 
     img = Image.fromarray(color_buf, mode="RGB")
     draw = ImageDraw.Draw(img)
